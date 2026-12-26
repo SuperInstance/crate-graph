@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result};
-use petgraph::algo::toposort;
+use petgraph::algo::{kosaraju_scc, toposort};
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::Direction;
 
@@ -27,12 +27,16 @@ impl CrateNode {
         let name = package
             .get("name")
             .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
+            .context("missing package.name")?
             .to_string();
         let version = package
             .get("version")
             .and_then(|v| v.as_str())
-            .unwrap_or("0.0.0")
+            .unwrap_or(if package.get("version").is_some() {
+                "workspace"
+            } else {
+                "0.0.0"
+            })
             .to_string();
 
         let features: Vec<String> = value
@@ -41,21 +45,24 @@ impl CrateNode {
             .map(|t| t.keys().cloned().collect())
             .unwrap_or_default();
 
-        let mut deps = Vec::new();
-
-        // [dependencies]
-        if let Some(dep_table) = value.get("dependencies").and_then(|v| v.as_table()) {
-            for key in dep_table.keys() {
-                deps.push(key.clone());
+        // Normal, dev and build dependencies, also under [target.*]; a renamed
+        // dependency counts under its package name.
+        let mut tables = vec![&value];
+        if let Some(targets) = value.get("target").and_then(|v| v.as_table()) {
+            tables.extend(targets.values());
+        }
+        let mut deps = BTreeSet::new();
+        for table in tables {
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(dep_table) = table.get(kind).and_then(|v| v.as_table()) {
+                    for (key, spec) in dep_table {
+                        let real = spec.get("package").and_then(|v| v.as_str());
+                        deps.insert(real.unwrap_or(key).to_string());
+                    }
+                }
             }
         }
-
-        // [dev-dependencies]
-        if let Some(dep_table) = value.get("dev-dependencies").and_then(|v| v.as_table()) {
-            for key in dep_table.keys() {
-                deps.push(key.clone());
-            }
-        }
+        let deps: Vec<String> = deps.into_iter().collect();
 
         Ok(CrateNode {
             name,
@@ -84,7 +91,9 @@ impl DependencyGraph {
         // Add all nodes first.
         for krate in &crates {
             let idx = graph.add_node(krate.clone());
-            name_index.insert(krate.name.clone(), idx);
+            if name_index.insert(krate.name.clone(), idx).is_some() {
+                anyhow::bail!("duplicate crate name: {}", krate.name);
+            }
         }
 
         // Add edges: dependency -> dependent (dep points to crate that depends on it).
@@ -94,7 +103,10 @@ impl DependencyGraph {
             for dep_name in &krate.dependencies {
                 if let Some(&src_idx) = name_index.get(dep_name) {
                     // Edge: src (dependency) -> dep_idx (dependent crate)
-                    graph.add_edge(src_idx, dep_idx, ());
+                    // One edge per pair; a self dev-dependency is not a cycle.
+                    if src_idx != dep_idx {
+                        graph.update_edge(src_idx, dep_idx, ());
+                    }
                 }
                 // Skip deps not in our fleet (external crates).
             }
@@ -124,23 +136,30 @@ impl DependencyGraph {
 
         for krate in &crates {
             let idx = graph.add_node(krate.clone());
-            name_index.insert(krate.name.clone(), idx);
+            if name_index.insert(krate.name.clone(), idx).is_some() {
+                anyhow::bail!("duplicate crate name: {}", krate.name);
+            }
         }
 
         for krate in &crates {
             let dep_idx = *name_index.get(&krate.name).context("missing node")?;
             for dep_name in &krate.dependencies {
                 if let Some(&src_idx) = name_index.get(dep_name) {
-                    graph.add_edge(src_idx, dep_idx, ());
+                    // One edge per pair; a self dev-dependency is not a cycle.
+                    if src_idx != dep_idx {
+                        graph.update_edge(src_idx, dep_idx, ());
+                    }
                 }
             }
         }
 
-        let mut cycle_nodes = Vec::new();
-        let sorted = toposort(&graph, None);
-        if let Err(cycle) = sorted {
-            cycle_nodes.push(graph[cycle.node_id()].name.clone());
-        }
+        let mut cycle_nodes: Vec<String> = kosaraju_scc(&graph)
+            .into_iter()
+            .filter(|c| c.len() > 1)
+            .flatten()
+            .map(|i| graph[i].name.clone())
+            .collect();
+        cycle_nodes.sort();
 
         Ok((
             DependencyGraph { graph, name_index },
@@ -201,219 +220,125 @@ impl DependencyGraph {
     }
 }
 
-/// Computes dependency layers.
-/// Layer 0 = crates with no in-fleet dependencies.
-/// Layer N = depends only on crates in layers 0..N.
+/// Dependency cycles collapsed to one component each, dependencies first.
+/// Returns the components (members sorted by name) and each node's component.
+fn components(g: &DiGraph<CrateNode, ()>) -> (Vec<Vec<NodeIndex>>, Vec<usize>) {
+    let mut comps = kosaraju_scc(g);
+    comps.reverse();
+    let mut of = vec![0; g.node_count()];
+    for (c, members) in comps.iter_mut().enumerate() {
+        members.sort_by(|&a, &b| g[a].name.cmp(&g[b].name));
+        for m in members {
+            of[m.index()] = c;
+        }
+    }
+    (comps, of)
+}
+
+/// Longest chain ending (`Incoming`) or starting (`Outgoing`) at each component,
+/// as its length and the neighbouring component on it.
+fn longest(
+    g: &DiGraph<CrateNode, ()>,
+    comps: &[Vec<NodeIndex>],
+    of: &[usize],
+    direction: Direction,
+) -> Vec<(usize, Option<usize>)> {
+    let mut best = vec![(0, None); comps.len()];
+    let mut order: Vec<usize> = (0..comps.len()).collect();
+    if direction == Direction::Outgoing {
+        order.reverse();
+    }
+    for c in order {
+        for &m in &comps[c] {
+            for n in g.neighbors_directed(m, direction) {
+                let other = of[n.index()];
+                if other != c && best[other].0 + 1 > best[c].0 {
+                    best[c] = (best[other].0 + 1, Some(other));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Computes dependency layers. Layer 0 = crates with no in-fleet dependencies.
 pub struct LayerCalculator;
 
 impl LayerCalculator {
-    /// Compute layers for all crates in the graph.
-    /// Returns a map from layer number to crate names in that layer.
+    /// Every crate appears in exactly one layer. Crates that form a dependency
+    /// cycle share a layer.
     pub fn compute(graph: &DependencyGraph) -> Vec<BTreeSet<String>> {
         let g = graph.graph();
+        let (comps, of) = components(g);
         let mut layers: Vec<BTreeSet<String>> = Vec::new();
-        let mut assigned: HashMap<NodeIndex, usize> = HashMap::new();
-
-        // Iteratively assign layers.
-        let total = g.node_count();
-        while assigned.len() < total {
-            let mut current_layer = BTreeSet::new();
-            let mut newly_assigned: Vec<NodeIndex> = Vec::new();
-            for idx in g.node_indices() {
-                if assigned.contains_key(&idx) {
-                    continue;
-                }
-                // Check all incoming neighbors (dependencies of this crate) are assigned.
-                let deps_assigned = g
-                    .neighbors_directed(idx, Direction::Incoming)
-                    .all(|dep| assigned.contains_key(&dep));
-                if deps_assigned {
-                    current_layer.insert(g[idx].name.clone());
-                    newly_assigned.push(idx);
-                }
+        for (members, (depth, _)) in comps.iter().zip(longest(g, &comps, &of, Direction::Incoming)) {
+            if layers.len() <= depth {
+                layers.resize(depth + 1, BTreeSet::new());
             }
-            if current_layer.is_empty() {
-                break;
-            }
-            let layer_num = layers.len();
-            for idx in newly_assigned {
-                assigned.insert(idx, layer_num);
-            }
-            layers.push(current_layer);
+            layers[depth].extend(members.iter().map(|&m| g[m].name.clone()));
         }
-
         layers
     }
 
-    /// Get the layer number for a specific crate.
+    /// The layer of one crate.
     pub fn layer_of(graph: &DependencyGraph, name: &str) -> Option<usize> {
-        let layers = Self::compute(graph);
-        for (i, layer) in layers.iter().enumerate() {
-            if layer.contains(name) {
-                return Some(i);
-            }
-        }
-        None
+        Self::compute(graph).iter().position(|l| l.contains(name))
     }
 }
 
-/// Finds the longest dependency chain in the fleet (critical path).
+/// Longest dependency chain. A dependency cycle counts as a single step and is
+/// named by its first member.
 pub struct CriticalPath;
 
 impl CriticalPath {
-    /// Find the longest path in the DAG.
-    /// Returns (length, path of crate names).
-    /// Handles cyclic graphs by treating them as DAG with cycle-breaking.
+    /// Length in edges and the chain, dependencies first.
     pub fn find(graph: &DependencyGraph) -> (usize, Vec<String>) {
         let g = graph.graph();
-
-        let sorted = toposort(g, None).unwrap_or_else(|e| {
-            // For cyclic graphs, do a manual topo sort excluding cycle edges
-            let mut result = Vec::new();
-            let mut visited = HashSet::new();
-            let mut on_stack = HashSet::new();
-            for idx in g.node_indices() {
-                Self::dfs_topo(g, idx, &mut visited, &mut on_stack, &mut result);
-            }
-            result
-        });
-
-        let mut best_len = 0usize;
-        let mut best_path: Vec<String> = Vec::new();
-        let mut dist: HashMap<NodeIndex, usize> = HashMap::new();
-        let mut predecessor: HashMap<NodeIndex, Option<NodeIndex>> = HashMap::new();
-
-        for &node in &sorted {
-            let mut max_pred_dist = 0usize;
-            let mut max_pred: Option<NodeIndex> = None;
-
-            for pred in g.neighbors_directed(node, Direction::Incoming) {
-                if let Some(&d) = dist.get(&pred) {
-                    if d + 1 > max_pred_dist {
-                        max_pred_dist = d + 1;
-                        max_pred = Some(pred);
-                    }
-                }
-            }
-
-            dist.insert(node, max_pred_dist);
-            predecessor.insert(node, max_pred);
-
-            if max_pred_dist > best_len {
-                best_len = max_pred_dist;
-                best_path = Vec::new();
-                let mut cur = Some(node);
-                while let Some(n) = cur {
-                    best_path.push(g[n].name.clone());
-                    cur = predecessor.get(&n).copied().flatten();
-                }
-                best_path.reverse();
+        let (comps, of) = components(g);
+        let best = longest(g, &comps, &of, Direction::Incoming);
+        let mut end = 0;
+        for c in 1..comps.len() {
+            if best[c].0 > best[end].0 {
+                end = c;
             }
         }
-
-        if best_path.is_empty() && !sorted.is_empty() {
-            best_path.push(g[sorted[0]].name.clone());
+        if comps.is_empty() {
+            return (0, Vec::new());
         }
-
-        (best_len, best_path)
+        let mut path = Vec::new();
+        let mut cur = Some(end);
+        while let Some(c) = cur {
+            path.push(g[comps[c][0]].name.clone());
+            cur = best[c].1;
+        }
+        path.reverse();
+        (best[end].0, path)
     }
 
-    fn dfs_topo(
-        g: &DiGraph<CrateNode, ()>,
-        node: NodeIndex,
-        visited: &mut HashSet<NodeIndex>,
-        on_stack: &mut HashSet<NodeIndex>,
-        result: &mut Vec<NodeIndex>,
-    ) {
-        if visited.contains(&node) {
-            return;
-        }
-        if on_stack.contains(&node) {
-            return; // cycle — skip
-        }
-        on_stack.insert(node);
-        for neighbor in g.neighbors_directed(node, Direction::Incoming) {
-            Self::dfs_topo(g, neighbor, visited, on_stack, result);
-        }
-        on_stack.remove(&node);
-        visited.insert(node);
-        result.push(node);
-    }
-
-    /// Find the longest chain that includes a specific crate.
+    /// The longest chain that passes through `name`.
     pub fn find_through(graph: &DependencyGraph, name: &str) -> (usize, Vec<String>) {
         let g = graph.graph();
-        let ni = graph.name_index();
-        let start = match ni.get(name) {
-            Some(i) => *i,
-            None => return (0, Vec::new()),
+        let Some(&start) = graph.name_index().get(name) else {
+            return (0, Vec::new());
         };
-
-        // Find longest path to this node from roots.
-        let sorted = toposort(g, None).unwrap_or_default();
-        let mut dist_to: HashMap<NodeIndex, usize> = HashMap::new();
-        let mut pred_to: HashMap<NodeIndex, Option<NodeIndex>> = HashMap::new();
-
-        for &node in &sorted {
-            let mut max_d = 0usize;
-            let mut max_p: Option<NodeIndex> = None;
-            for p in g.neighbors_directed(node, Direction::Incoming) {
-                if let Some(&d) = dist_to.get(&p) {
-                    if d + 1 > max_d {
-                        max_d = d + 1;
-                        max_p = Some(p);
-                    }
-                }
-            }
-            dist_to.insert(node, max_d);
-            pred_to.insert(node, max_p);
-        }
-
-        // Find longest path from this node to leaves.
-        let mut dist_from: HashMap<NodeIndex, usize> = HashMap::new();
-        let mut succ_from: HashMap<NodeIndex, Option<NodeIndex>> = HashMap::new();
-
-        for &node in sorted.iter().rev() {
-            let mut max_d = 0usize;
-            let mut max_s: Option<NodeIndex> = None;
-            for s in g.neighbors_directed(node, Direction::Outgoing) {
-                if let Some(&d) = dist_from.get(&s) {
-                    if d + 1 > max_d {
-                        max_d = d + 1;
-                        max_s = Some(s);
-                    }
-                }
-            }
-            dist_from.insert(node, max_d);
-            succ_from.insert(node, max_s);
-        }
-
-        let total_len = dist_to.get(&start).copied().unwrap_or(0)
-            + dist_from.get(&start).copied().unwrap_or(0);
-
-        // Reconstruct path: root -> ... -> start -> ... -> leaf
+        let (comps, of) = components(g);
+        let below = longest(g, &comps, &of, Direction::Incoming);
+        let above = longest(g, &comps, &of, Direction::Outgoing);
+        let start_comp = of[start.index()];
         let mut path = Vec::new();
-        // Backtrack to root.
-        let mut chain_to = Vec::new();
-        let mut cur = Some(start);
-        while let Some(n) = cur {
-            chain_to.push(g[n].name.clone());
-            cur = pred_to.get(&n).copied().flatten();
+        let mut cur = below[start_comp].1;
+        while let Some(c) = cur {
+            path.push(g[comps[c][0]].name.clone());
+            cur = below[c].1;
         }
-        chain_to.reverse();
-
-        // Forward to leaf.
-        let mut chain_from = Vec::new();
-        cur = succ_from.get(&start).copied().flatten();
-        while let Some(n) = cur {
-            chain_from.push(g[n].name.clone());
-            cur = succ_from.get(&n).copied().flatten();
+        path.reverse();
+        path.push(name.to_string());
+        cur = above[start_comp].1;
+        while let Some(c) = cur {
+            path.push(g[comps[c][0]].name.clone());
+            cur = above[c].1;
         }
-
-        path = chain_to;
-        path.extend(chain_from);
-
-        (total_len, path)
+        (below[start_comp].0 + above[start_comp].0, path)
     }
 }
 
@@ -443,7 +368,7 @@ impl<'a> ImpactAnalyzer<'a> {
             while let Some(node) = stack.pop() {
                 for neighbor in g.neighbors_directed(node, Direction::Outgoing) {
                     let nname = &g[neighbor].name;
-                    if visited.insert(nname.clone()) {
+                    if neighbor != start && visited.insert(nname.clone()) {
                         stack.push(neighbor);
                     }
                 }
@@ -515,187 +440,116 @@ impl<'a> ImpactAnalyzer<'a> {
                 (name, count)
             })
             .collect();
-        ranks.sort_by(|a, b| b.1.cmp(&a.1));
+        ranks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranks
     }
 }
 
-/// Checks if two dependency subgraphs are structurally identical (bisimulation).
-/// A borrowed concept from category theory / concurrency theory.
+/// Finds crates whose dependency trees have the same shape: they are bisimilar,
+/// counting multiplicity, when their dependencies can be paired off into
+/// bisimilar pairs.
 pub struct BisimulationChecker;
 
 impl BisimulationChecker {
-    /// Check if two crate subgraphs rooted at `name_a` and `name_b` are bisimilar.
-    /// Two subgraphs are bisimilar if there exists a relation R such that:
-    /// - (a, b) in R implies their direct dependency sets are matched via R
-    /// - For every dependency a' of a, there exists b' of b such that (a', b') in R
-    ///   and vice versa.
-    pub fn check(
-        graph: &DependencyGraph,
-        name_a: &str,
-        name_b: &str,
-    ) -> bool {
-        let g = graph.graph();
-        let ni = graph.name_index();
-
-        let a = match ni.get(name_a) {
-            Some(&i) => i,
-            None => return false,
-        };
-        let b = match ni.get(name_b) {
-            Some(&i) => i,
-            None => return false,
-        };
-
-        // Check basic structural equivalence.
-        let a_deps: BTreeSet<NodeIndex> = g
-            .neighbors_directed(a, Direction::Incoming)
-            .collect();
-        let b_deps: BTreeSet<NodeIndex> = g
-            .neighbors_directed(b, Direction::Incoming)
-            .collect();
-
-        if a_deps.len() != b_deps.len() {
-            return false;
+    /// The coarsest such equivalence, by partition refinement: one class per node.
+    fn classes(g: &DiGraph<CrateNode, ()>) -> Vec<usize> {
+        let mut class = vec![0; g.node_count()];
+        let mut count = 1;
+        loop {
+            let mut ids: HashMap<(usize, Vec<usize>), usize> = HashMap::new();
+            let next: Vec<usize> = g
+                .node_indices()
+                .map(|n| {
+                    let mut deps: Vec<usize> = g
+                        .neighbors_directed(n, Direction::Incoming)
+                        .map(|d| class[d.index()])
+                        .collect();
+                    deps.sort_unstable();
+                    let fresh = ids.len();
+                    *ids.entry((class[n.index()], deps)).or_insert(fresh)
+                })
+                .collect();
+            if ids.len() == count {
+                return class;
+            }
+            count = ids.len();
+            class = next;
         }
-
-        // Build a bisimulation relation iteratively.
-        let mut relation: HashSet<(NodeIndex, NodeIndex)> = HashSet::new();
-        let mut worklist = vec![(a, b)];
-
-        while let Some((x, y)) = worklist.pop() {
-            if relation.contains(&(x, y)) {
-                continue;
-            }
-
-            let x_deps: Vec<NodeIndex> = g
-                .neighbors_directed(x, Direction::Incoming)
-                .collect();
-            let y_deps: Vec<NodeIndex> = g
-                .neighbors_directed(y, Direction::Incoming)
-                .collect();
-
-            if x_deps.len() != y_deps.len() {
-                return false;
-            }
-
-            relation.insert((x, y));
-
-            // Try to find a matching for each x_dep to a y_dep.
-            // Use greedy matching with bisimulation check.
-            let mut y_matched: HashSet<NodeIndex> = HashSet::new();
-
-            for &xd in &x_deps {
-                let mut found = false;
-                for &yd in &y_deps {
-                    if y_matched.contains(&yd) {
-                        continue;
-                    }
-                    // Check structural compatibility at this level.
-                    let xd_deps = g
-                        .neighbors_directed(xd, Direction::Incoming)
-                        .count();
-                    let yd_deps = g
-                        .neighbors_directed(yd, Direction::Incoming)
-                        .count();
-                    if xd_deps == yd_deps {
-                        y_matched.insert(yd);
-                        worklist.push((xd, yd));
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    return false;
-                }
-            }
-        }
-
-        // Verify the relation is a valid bisimulation.
-        for &(x, y) in &relation {
-            let x_deps: Vec<NodeIndex> = g
-                .neighbors_directed(x, Direction::Incoming)
-                .collect();
-            let y_deps: Vec<NodeIndex> = g
-                .neighbors_directed(y, Direction::Incoming)
-                .collect();
-
-            // For each x_dep, must have matching y_dep in relation.
-            for xd in &x_deps {
-                let has_match = relation.iter().any(|(a, b)| *a == *xd && y_deps.contains(b));
-                if !has_match {
-                    // Also accept if x_dep is not in our fleet (external).
-                    if ni.contains_key(&g[*xd].name) {
-                        return false;
-                    }
-                }
-            }
-
-            for yd in &y_deps {
-                let has_match = relation.iter().any(|(a, b)| *b == *yd && x_deps.contains(a));
-                if !has_match {
-                    if ni.contains_key(&g[*yd].name) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        true
     }
 
-    /// Find all pairs of crates that have structurally identical dependency subgraphs.
+    /// Whether two crates are bisimilar; `false` if either is unknown.
+    pub fn check(graph: &DependencyGraph, name_a: &str, name_b: &str) -> bool {
+        let ni = graph.name_index();
+        let (Some(a), Some(b)) = (ni.get(name_a), ni.get(name_b)) else {
+            return false;
+        };
+        let class = Self::classes(graph.graph());
+        class[a.index()] == class[b.index()]
+    }
+
+    /// Every bisimilar pair, each listed once, sorted.
     pub fn find_bisimilar_pairs(graph: &DependencyGraph) -> Vec<(String, String)> {
-        let crates: Vec<&CrateNode> = graph.crates();
-        let mut pairs = Vec::new();
-
-        // Group by dependency count for efficiency.
-        let mut by_dep_count: HashMap<usize, Vec<&str>> = HashMap::new();
-        for krate in &crates {
-            let count = graph.direct_dependencies(&krate.name).len();
-            by_dep_count.entry(count).or_default().push(&krate.name);
+        let class = Self::classes(graph.graph());
+        let mut groups: HashMap<usize, Vec<&str>> = HashMap::new();
+        for (krate, &c) in graph.crates().iter().zip(&class) {
+            groups.entry(c).or_default().push(&krate.name);
         }
-
-        for (_, group) in &by_dep_count {
-            for i in 0..group.len() {
-                for j in (i + 1)..group.len() {
-                    if Self::check(graph, group[i], group[j]) {
-                        pairs.push((group[i].to_string(), group[j].to_string()));
-                    }
+        let mut pairs = Vec::new();
+        for group in groups.values_mut() {
+            group.sort_unstable();
+            for (i, a) in group.iter().enumerate() {
+                for b in &group[i + 1..] {
+                    pairs.push((a.to_string(), b.to_string()));
                 }
             }
         }
-
+        pairs.sort();
         pairs
     }
 }
 
-/// Scan a directory for Cargo.toml files and parse them.
+/// Read every Cargo.toml in `dir` and below (`target` directories are not
+/// entered). Manifests that cannot be parsed are reported on stderr; workspace
+/// manifests without a package are passed over.
 pub fn scan_cargo_tomls(dir: &str) -> Result<Vec<CrateNode>> {
     let mut crates = Vec::new();
-    scan_recursive(dir, &mut crates)?;
-    Ok(crates)
-}
-
-fn scan_recursive(dir: &str, crates: &mut Vec<CrateNode>) -> Result<()> {
-    let entries = std::fs::read_dir(dir).context("cannot read dir")?;
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            let cargo = path.join("Cargo.toml");
-            if cargo.exists() {
-                let content = std::fs::read_to_string(&cargo)?;
-                if let Ok(krate) = CrateNode::from_toml_str(&content, cargo.to_str().unwrap_or("")) {
-                    crates.push(krate);
-                }
+    let mut seen = HashSet::new();
+    let mut pending = vec![std::path::PathBuf::from(dir)];
+    while let Some(path) = pending.pop() {
+        // Each real directory once, so that symbolic link loops end.
+        let real = std::fs::canonicalize(&path).context("cannot read dir")?;
+        if !seen.insert(real) {
+            continue;
+        }
+        let entries = std::fs::read_dir(&path).context("cannot read dir")?;
+        let cargo = path.join("Cargo.toml");
+        if cargo.is_file() {
+            let shown = cargo.to_string_lossy().into_owned();
+            let parsed = std::fs::read_to_string(&cargo)
+                .map_err(anyhow::Error::from)
+                .and_then(|content| {
+                    let value: toml::Value = content.parse()?;
+                    if value.get("package").is_none() && value.get("workspace").is_some() {
+                        return Ok(None);
+                    }
+                    CrateNode::from_toml_str(&content, &shown).map(Some)
+                });
+            match parsed {
+                Ok(Some(krate)) => crates.push(krate),
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: skipped {shown}: {e:#}"),
             }
-            // Don't recurse into target dirs.
-            if path.file_name().map(|n| n != "target").unwrap_or(true) {
-                scan_recursive(path.to_str().unwrap(), crates)?;
+        }
+        if path != std::path::Path::new(dir) && path.file_name().is_some_and(|n| n == "target") {
+            continue;
+        }
+        for entry in entries {
+            let child = entry?.path();
+            if child.is_dir() {
+                pending.push(child);
             }
         }
     }
-    Ok(())
+    crates.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(crates)
 }

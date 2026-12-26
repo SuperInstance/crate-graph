@@ -1,7 +1,7 @@
 [package]
 repository = "https://github.com/SuperInstance/crate-graph"
 name = "crate-graph"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Dependency graph analysis for Rust crate fleets"
 license = "MIT"
