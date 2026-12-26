@@ -70,7 +70,11 @@ unixy = "1"
 #[test]
 fn the_given_directory_is_scanned_and_link_loops_end() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"root\"\n").unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"root\"\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir.path(), dir.path().join("again")).unwrap();
     let found = scan_cargo_tomls(dir.path().to_str().unwrap()).unwrap();
@@ -87,7 +91,10 @@ fn empty_folder_is_an_error_not_a_panic() {
         .unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("no crates found") && !err.contains("panicked"), "{err}");
+    assert!(
+        err.contains("no crates found") && !err.contains("panicked"),
+        "{err}"
+    );
 }
 
 /// Greatest bisimulation by brute force: start with all pairs, delete pairs

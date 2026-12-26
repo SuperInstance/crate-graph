@@ -123,10 +123,7 @@ impl DependencyGraph {
             );
         }
 
-        Ok(DependencyGraph {
-            graph,
-            name_index,
-        })
+        Ok(DependencyGraph { graph, name_index })
     }
 
     /// Build allowing cycles (returns graph + cycle info instead of erroring).
@@ -161,10 +158,7 @@ impl DependencyGraph {
             .collect();
         cycle_nodes.sort();
 
-        Ok((
-            DependencyGraph { graph, name_index },
-            cycle_nodes,
-        ))
+        Ok((DependencyGraph { graph, name_index }, cycle_nodes))
     }
 
     pub fn node_count(&self) -> usize {
@@ -271,7 +265,10 @@ impl LayerCalculator {
         let g = graph.graph();
         let (comps, of) = components(g);
         let mut layers: Vec<BTreeSet<String>> = Vec::new();
-        for (members, (depth, _)) in comps.iter().zip(longest(g, &comps, &of, Direction::Incoming)) {
+        for (members, (depth, _)) in comps
+            .iter()
+            .zip(longest(g, &comps, &of, Direction::Incoming))
+        {
             if layers.len() <= depth {
                 layers.resize(depth + 1, BTreeSet::new());
             }

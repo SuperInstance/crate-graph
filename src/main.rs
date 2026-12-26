@@ -1,7 +1,7 @@
-use crate_graph::*;
 use anyhow::Result;
 use clap::Parser;
 use colored::*;
+use crate_graph::*;
 
 #[derive(Parser)]
 #[command(name = "crate-graph", about = "Analyze Rust crate dependency graphs")]
@@ -33,7 +33,10 @@ fn main() -> Result<()> {
 
     println!("🔍 Scanning {} for Cargo.toml files...", cli.dir);
     let crates = scan_cargo_tomls(&cli.dir)?;
-    println!("   Found {} crate manifests", crates.len().to_string().green());
+    println!(
+        "   Found {} crate manifests",
+        crates.len().to_string().green()
+    );
 
     // Deduplicate by name (keep first seen).
     let mut seen = std::collections::HashSet::new();
@@ -42,7 +45,10 @@ fn main() -> Result<()> {
         .filter(|c| {
             let first = seen.insert(c.name.clone());
             if !first {
-                eprintln!("warning: duplicate crate name {}, ignored {}", c.name, c.path);
+                eprintln!(
+                    "warning: duplicate crate name {}, ignored {}",
+                    c.name, c.path
+                );
             }
             first
         })
@@ -58,7 +64,10 @@ fn main() -> Result<()> {
         println!("   ⚠️ Cycles detected: {:?}", cycles);
     }
     println!("   Nodes: {}", graph.node_count().to_string().green());
-    println!("   Edges (in-fleet): {}", graph.edge_count().to_string().green());
+    println!(
+        "   Edges (in-fleet): {}",
+        graph.edge_count().to_string().green()
+    );
 
     // Layer calculation.
     println!("\n🧱 Computing dependency layers...");
@@ -100,7 +109,11 @@ fn main() -> Result<()> {
     println!("\n💥 Computing impact analysis...");
     let analyzer = ImpactAnalyzer::new(&graph);
     let (most_dep, count) = analyzer.most_depended_on();
-    println!("   Most-depended-on: {} ({} downstream)", most_dep.cyan(), count.to_string().red());
+    println!(
+        "   Most-depended-on: {} ({} downstream)",
+        most_dep.cyan(),
+        count.to_string().red()
+    );
 
     // Top 10.
     println!("\n   🏆 Top 10 by downstream impact:");
@@ -155,7 +168,10 @@ fn main() -> Result<()> {
         if pairs.is_empty() {
             println!("   No bisimilar pairs found");
         } else {
-            println!("   Found {} bisimilar pairs:", pairs.len().to_string().green());
+            println!(
+                "   Found {} bisimilar pairs:",
+                pairs.len().to_string().green()
+            );
             for (a, b) in pairs.iter().take(20) {
                 println!("   {} ↔ {}", a.cyan(), b.cyan());
             }
@@ -166,12 +182,33 @@ fn main() -> Result<()> {
     println!("\n{}", "═".repeat(60).bright_blue());
     println!("{}", "  SUMMARY".bright_blue().bold());
     println!("{}", "═".repeat(60).bright_blue());
-    println!("   Total crates:        {}", graph.node_count().to_string().green());
-    println!("   Internal edges:      {}", graph.edge_count().to_string().green());
-    println!("   Max layer:           {}", layers.len().saturating_sub(1).to_string().green());
+    println!(
+        "   Total crates:        {}",
+        graph.node_count().to_string().green()
+    );
+    println!(
+        "   Internal edges:      {}",
+        graph.edge_count().to_string().green()
+    );
+    println!(
+        "   Max layer:           {}",
+        layers.len().saturating_sub(1).to_string().green()
+    );
     println!("   Longest path:        {} edges", len.to_string().green());
-    println!("   Most-depended-on:    {} ({})", most_dep.cyan(), count.to_string().red());
-    println!("   Layer 0 (leaf):      {} crates", layers.first().map(|l| l.len()).unwrap_or(0).to_string().green());
+    println!(
+        "   Most-depended-on:    {} ({})",
+        most_dep.cyan(),
+        count.to_string().red()
+    );
+    println!(
+        "   Layer 0 (leaf):      {} crates",
+        layers
+            .first()
+            .map(|l| l.len())
+            .unwrap_or(0)
+            .to_string()
+            .green()
+    );
     println!();
 
     Ok(())
