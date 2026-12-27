@@ -6,6 +6,11 @@ edition = "2021"
 description = "Dependency graph analysis for Rust crate fleets"
 license = "MIT"
 
+homepage = "https://github.com/SuperInstance/crate-graph"
+documentation = "https://docs.rs/crate-graph"
+readme = "README.md"
+keywords = ["crate", "graph", "math", "algorithms"]
+categories = ["mathematics", "algorithms"]
 [dependencies]
 petgraph = "0.6"
 serde = { version = "1", features = ["derive"] }
