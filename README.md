@@ -78,6 +78,22 @@ See [ARCHITECTURE.md](https://github.com/SuperInstance/SuperInstance/blob/main/A
 
 1. Sangiorgi, D. (2009). "On the Origins of Bisimulation and Coinduction." *ACM Transactions on Programming Languages and Systems*, 31(4).
 
+## Installation
+
+```toml
+[dependencies]
+crate-graph = "0.2"
+```
+
+## Limitations
+
+This is a 0.x research-grade crate: the API may change between minor versions, and it has not been independently audited. Where results are numerical, they are computed in floating point with tolerances, so validate against your own references before relying on them in production.
+
+## Links
+
+- API docs: https://docs.rs/crate-graph
+- crates.io: https://crates.io/crates/crate-graph
+
 ## License
 
 MIT
