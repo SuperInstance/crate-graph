@@ -11,36 +11,36 @@ When a monorepo or fleet contains dozens to hundreds of crates, understanding th
 **Graph construction:**
 1. Scan directory for `Cargo.toml` files
 2. Parse each with `toml` crate to extract crate name and dependencies
-3. Build a `petgraph::DiGraph<String, ()>` where nodes are crate names and edges are dependencies
-4. Detect cycles via DFS (O(V + E))
+3. Build a `petgraph` directed graph where nodes are crates and edges run from a dependency to its dependent (normal, dev, build and target dependencies)
+4. Find cycles as strongly connected components (O(V + E))
 
 **Layer computation (topological layering):**
-```
-layer(v) = 0  if v has no in-fleet dependents
+```text
+layer(v) = 0  if v has no in-fleet dependencies
          = 1 + max(layer(u) for all u that v depends on)
 ```
-Crates at layer 0 are leaf crates (depended-on by others but depend on nothing in-fleet). Higher layers are higher-level crates. Computed via Kahn's algorithm: O(V + E).
+Crates at layer 0 are leaf crates (depended-on by others but depend on nothing in-fleet). Higher layers are higher-level crates. Crates in a dependency cycle share one layer, so every crate appears in the report.
 
 **Critical path:**
 The longest path in the DAG, computed via dynamic programming on the topologically sorted graph:
 
-```
+```text
 dist(v) = max(dist(u) + 1) for all edges (u, v)
 ```
 
-This represents the longest compilation chain — if crate A depends on B depends on C, the path length is 2 (two sequential compilation steps).
+This represents the longest compilation chain — if crate A depends on B depends on C, the path length is 2 (two sequential compilation steps). A dependency cycle counts as one step.
 
 **Impact analysis:**
 For each crate, count how many other crates transitively depend on it (downstream impact):
 
-```
+```text
 downstream(v) = |{u : v ∈ ancestors(u)}|
 ```
 
 Computed via reverse BFS from each node. O(V × (V + E)) for all nodes.
 
 **Bisimulation:**
-Two nodes u and v are bisimilar if they have identical dependency signatures — same set of dependencies and dependents. Found by clustering on (dep_signature, rdep_signature) pairs. O(V × E) in the naive case.
+Two crates are bisimilar if their dependencies can be paired off into bisimilar pairs, so their dependency trees have the same shape. Dependents are not considered. Found by partition refinement.
 
 ## Quick Start
 
@@ -63,7 +63,7 @@ cargo run -- --bisimilar
 | Module | Description |
 |--------|-------------|
 | `DependencyGraph` | Graph construction with cycle detection |
-| `LayerCalculator` | Topological layering (Kahn's algorithm) |
+| `LayerCalculator` | Topological layering |
 | `CriticalPath` | Longest dependency chain |
 | `ImpactAnalyzer` | Downstream impact per crate |
 | `BisimulationChecker` | Structural equivalence detection |
@@ -74,20 +74,9 @@ Crate Graph provides the **fleet topology analysis** for the SuperInstance ecosy
 
 See [ARCHITECTURE.md](https://github.com/SuperInstance/SuperInstance/blob/main/ARCHITECTURE.md).
 
-**Key insight — Why avoidance dominates:** The 294:1 ratio is not arbitrary. It emerges from the asymmetry of natural selection: a false negative (missing a threat) can be fatal, while a false positive (avoiding a non-threat) wastes only a small amount of energy. The optimal avoidance probability p* that maximizes expected reproductive fitness under asymmetric costs is:
-
-```
-p* = cost_false_negative / (cost_false_negative + cost_false_positive)
-```
-
-When cost_false_negative / cost_false_positive ≈ 294 (e.g., death vs. mild inconvenience), p* ≈ 294/295 ≈ 0.9966. This is the mathematical origin of the conservation ratio.
-
-**Bisimulation checking detail:** Two crates are bisimilar if their dependency neighborhoods are structurally identical — same number of internal dependencies at the same layers. This identifies refactoring opportunities: bisimilar crates can potentially be merged without affecting the overall architecture.
-
 ## References
 
-1. Kahn, A.B. (1962). "Topological Sorting of Large Networks." *Communications of the ACM*, 5(11), 558–562.
-2. Sangiorgi, D. (2009). "On the Origins of Bisimulation and Coinduction." *ACM Transactions on Programming Languages and Systems*, 31(4).
+1. Sangiorgi, D. (2009). "On the Origins of Bisimulation and Coinduction." *ACM Transactions on Programming Languages and Systems*, 31(4).
 
 ## License
 

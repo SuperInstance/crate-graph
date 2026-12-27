@@ -232,7 +232,10 @@ fn test_dedupe_by_name() {
         make_crate("b", vec!["a"]),
     ];
     let mut seen = HashSet::new();
-    let unique: Vec<_> = crates.into_iter().filter(|c| seen.insert(c.name.clone())).collect();
+    let unique: Vec<_> = crates
+        .into_iter()
+        .filter(|c| seen.insert(c.name.clone()))
+        .collect();
     let graph = DependencyGraph::build(unique).unwrap();
     assert_eq!(graph.node_count(), 2);
 }
